@@ -142,6 +142,38 @@ func TestCaptureReadsTranscriptFromHookPayload(t *testing.T) {
 	}
 }
 
+// TestCaptureClaudeCodeJSONLTranscript is the end-to-end guard for the JSONL
+// fix: the Stop hook pipes a payload whose transcript_path points at Claude
+// Code's JSONL session file, and the stored summary must be the human's
+// messages — not the JSON text truncated at the summary cap.
+func TestCaptureClaudeCodeJSONLTranscript(t *testing.T) {
+	t.Setenv("AUTOMEM_DIR", t.TempDir())
+
+	dir := t.TempDir()
+	transcriptPath := filepath.Join(dir, "session.jsonl")
+	transcript := strings.Join([]string{
+		`{"type":"user","message":{"role":"user","content":"refactor auth.py to use dataclasses"},"cwd":"/proj/api"}`,
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Edit","input":{"file_path":"/proj/api/src/auth.py"}}]},"cwd":"/proj/api"}`,
+		`{"type":"user","message":{"role":"user","content":"also keep the old constructor working"},"cwd":"/proj/api"}`,
+	}, "\n")
+	if err := os.WriteFile(transcriptPath, []byte(transcript), 0o600); err != nil {
+		t.Fatalf("write transcript: %v", err)
+	}
+
+	payload := fmt.Sprintf(`{"session_id":"abc","transcript_path":%q,"cwd":%q,"hook_event_name":"Stop"}`, transcriptPath, dir)
+	if out := run(t, payload, "capture", "--agent", "claude-code"); !strings.Contains(out, "captured") {
+		t.Fatalf("capture from JSONL hook payload failed: %q", out)
+	}
+
+	out := run(t, "", "recall", "--no-mark", "auth.py constructor")
+	if !strings.Contains(out, "refactor auth.py to use dataclasses") {
+		t.Fatalf("recall should surface the transcript's user message, got:\n%s", out)
+	}
+	if strings.Contains(out, `{"type":`) || strings.Contains(out, "transcript_path") {
+		t.Fatalf("capture stored the raw JSONL instead of the extracted summary:\n%s", out)
+	}
+}
+
 // TestRecallUsesCwdFromHookPayload exercises the Claude Code SessionStart hook
 // path (fix-cc-hooks-read-json-stdin-as-text): the hook pipes a JSON metadata
 // object on stdin (with cwd), and recall must use cwd-derived tokens as the
@@ -209,6 +241,40 @@ func firstLine(s string) string {
 		return s[:i]
 	}
 	return s
+}
+
+// TestExamplesReadmeOutput pins the output documented in examples/README.md to
+// what capture + recall actually print for the shipped example transcript and
+// query. That block had drifted: it claimed `score 1.000` and a pre-v0.4.0
+// role-prefixed single-line summary that the extractor never emits, so anyone
+// following the quickstart saw output disagreeing with the docs.
+func TestExamplesReadmeOutput(t *testing.T) {
+	t.Setenv("AUTOMEM_DIR", t.TempDir())
+
+	repoRoot, err := repoRootFromCaller()
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+
+	// The exact commands examples/README.md documents.
+	run(t, "", "capture", "--agent", "claude-code", "--cwd", "~/proj/api",
+		filepath.Join(repoRoot, "examples", "session.transcript"))
+	got := run(t, "", "recall", "what did we decide about auth.py?")
+	want := "# memory 1/1  (score 1.333)\n" +
+		"also make sure the old constructor keeps working for callers we don't own\n" +
+		"refactor auth.py to use dataclasses\n" +
+		"files: auth.py\n"
+	if got != want {
+		t.Errorf("recall output drifted from examples/README.md\n--- got ---\n%s\n--- want ---\n%s", got, want)
+	}
+
+	doc, err := os.ReadFile(filepath.Join(repoRoot, "examples", "README.md"))
+	if err != nil {
+		t.Fatalf("read examples/README.md: %v", err)
+	}
+	if !strings.Contains(string(doc), strings.TrimRight(want, "\n")) {
+		t.Errorf("examples/README.md no longer documents the real recall output:\n%s", want)
+	}
 }
 
 func TestForgetDeletesByID(t *testing.T) {

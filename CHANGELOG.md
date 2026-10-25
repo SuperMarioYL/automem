@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-10-26
+
+### Fixed
+
+- **capture now parses Claude Code's JSONL transcript** — the Stop hook hands
+  capture the file at its `transcript_path`, which is JSONL (one JSON object per
+  turn), not `user: text`. `ParseTranscript` only understood the plain-text
+  role format, so the roleless fallback collapsed the whole file into one user
+  message and the stored summary was the raw JSON text truncated at the 2000-rune
+  cap. Every memory captured on the "verified" Claude Code path therefore carried
+  a JSON blob instead of what the human asked for — the one thing the tool exists
+  to preserve. A recognized JSONL entry now contributes its message text (user
+  turns only) and tool inputs' paths as before; `tool_use`/`tool_result` blocks
+  never leak into the summary.
+- **`examples/README.md` documented output the binary never prints** — its
+  "Expected `recall` output" block claimed `score 1.000` and a pre-v0.4.0
+  role-prefixed single-line summary. The real output for the documented query is
+  `score 1.333` with the last user messages printed newest-first, one per line.
+- **The version-lockstep guard was blind to `web/site.json`** — it asserted
+  `VERSION == main.version == CHANGELOG head` and its comment claimed the repo had
+  no `web/site.json`, which stopped being true when v0.6.0 added the site. A
+  release that forgot the site's `meta.content_version` would publish a stale
+  version with CI still green; the guard now covers both site version fields.
+- **`CHANGELOG.md` link references** — the `[Unreleased]` link still compared from
+  `v0.5.0` (re-including the released v0.6.0 commits) and there was no `[0.6.0]:`
+  definition, so the 0.6.0 heading rendered as literal text on GitHub.
+
 ## [0.6.0] - 2026-09-19
 
 ### Fixed
@@ -107,7 +134,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a vhs `demo.tape` rendering the install → two-sessions → `stats` flow, and a
   bilingual README (English primary, Simplified Chinese sibling).
 
-[Unreleased]: https://github.com/SuperMarioYL/automem/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/SuperMarioYL/automem/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/SuperMarioYL/automem/releases/tag/v0.7.0
+[0.6.0]: https://github.com/SuperMarioYL/automem/releases/tag/v0.6.0
 [0.5.0]: https://github.com/SuperMarioYL/automem/releases/tag/v0.5.0
 [0.4.0]: https://github.com/SuperMarioYL/automem/releases/tag/v0.4.0
 [0.3.0]: https://github.com/SuperMarioYL/automem/releases/tag/v0.3.0

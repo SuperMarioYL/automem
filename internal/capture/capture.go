@@ -19,6 +19,7 @@ package capture
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"io"
 	"path"
@@ -167,13 +168,17 @@ var diffStatLine = regexp.MustCompile(`\d+ files? changed(?:, \d+ insertions?\(\
 // (^|[\s"'`(]) is kept so prose is still not tagged.
 var pathLike = regexp.MustCompile(`(?:^|[\s"'` + "`" + `(])((?:~/|/)?(?:[\w.-]+/)+[\w.-]+|[\w.-]+\.` + knownExtAlternation + `)`)
 
-// ParseTranscript reads a plain-text transcript from r and structures it. The
-// format is line-oriented and forgiving:
+// ParseTranscript reads a session transcript from r and structures it. Two
+// formats are understood, and a line is classified on its own:
 //
-//   - Lines beginning "user:" / "human:" contribute to UserMessages (the text
-//     after the colon; a following indented/continuation line is appended).
-//   - Any line may contribute file paths (matched by pathLike).
-//   - A git shortstat line anywhere sets DiffStat (last one wins).
+//   - Plain text: lines beginning "user:" / "human:" contribute to
+//     UserMessages (the text after the colon; a following indented/continuation
+//     line is appended). Any line may contribute file paths (matched by
+//     pathLike). A git shortstat line anywhere sets DiffStat (last one wins).
+//   - Claude Code JSONL: the file at a hook payload's `transcript_path` is
+//     JSONL — one JSON object per turn. A recognized entry contributes the
+//     text of its message to UserMessages when the turn is a user turn, and is
+//     otherwise ignored for UserMessages (its paths are still collected).
 //
 // Transcripts that carry no explicit roles (e.g. a bare prompt piped in) are
 // treated as a single user message — so `echo "fix auth" | automem capture`
@@ -213,6 +218,19 @@ func ParseTranscript(r io.Reader) (Transcript, error) {
 			t.DiffStat = m
 		}
 
+		// Claude Code's transcript (the file at the hook payload's
+		// transcript_path) is JSONL, one JSON object per turn, not
+		// "role: text". Translate a recognized entry into the same role/text
+		// shape the rest of this loop understands, so the summary carries the
+		// human's messages rather than a truncated JSON blob.
+		if e, ok := parseClaudeCodeEntry(line); ok {
+			sawRole = true
+			flush()
+			curRole = e.role()
+			curMsg.WriteString(e.text())
+			continue
+		}
+
 		if m := roleLine.FindStringSubmatch(line); m != nil {
 			sawRole = true
 			flush()
@@ -242,6 +260,86 @@ func ParseTranscript(r io.Reader) (Transcript, error) {
 	}
 
 	return t, nil
+}
+
+// claudeCodeEntry is the subset of one Claude Code transcript line that capture
+// needs. The transcript at a hook payload's `transcript_path` is JSONL — one
+// JSON object per turn, e.g.
+//
+//	{"type":"user","message":{"role":"user","content":"refactor auth.py"},"cwd":"/proj"}
+//	{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Edit","input":{"file_path":"/proj/src/auth.py"}}]}}
+//
+// Only the turn type/role and the message content are modeled; the decoder
+// ignores every other field.
+type claudeCodeEntry struct {
+	Type    string `json:"type"`
+	Message struct {
+		Role    string          `json:"role"`
+		Content json.RawMessage `json:"content"`
+	} `json:"message"`
+}
+
+// role is the turn's role, lowercased: the message role when present (the
+// authoritative field), otherwise the entry type. The result is matched against
+// the same "user"/"human" test the plain-text parser uses.
+func (e claudeCodeEntry) role() string {
+	if e.Message.Role != "" {
+		return strings.ToLower(e.Message.Role)
+	}
+	return strings.ToLower(e.Type)
+}
+
+// text is the turn's human-readable text (see contentText).
+func (e claudeCodeEntry) text() string { return contentText(e.Message.Content) }
+
+// parseClaudeCodeEntry reports whether line is one Claude Code transcript JSONL
+// entry and, if so, returns it. Recognition requires a JSON object carrying a
+// `type` or `message.role`, so a plain-text transcript line (never JSON) and an
+// unrelated JSON object both fall through to the text parser.
+func parseClaudeCodeEntry(line string) (claudeCodeEntry, bool) {
+	s := strings.TrimSpace(line)
+	if len(s) == 0 || s[0] != '{' {
+		return claudeCodeEntry{}, false
+	}
+	var e claudeCodeEntry
+	if err := json.Unmarshal([]byte(s), &e); err != nil {
+		return claudeCodeEntry{}, false
+	}
+	if e.Type == "" && e.Message.Role == "" {
+		return claudeCodeEntry{}, false
+	}
+	return e, true
+}
+
+// contentText returns the human-readable text of a Claude Code message
+// "content" field, which is either a bare string (a typed prompt) or an array of
+// content blocks. Only text blocks contribute: a tool_use block carries no text,
+// and a tool_result block carries tool output, which is not something the human
+// asked for. Paths inside tool inputs are collected separately, by extractPaths
+// scanning the raw line.
+func contentText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &blocks); err != nil {
+		return ""
+	}
+	parts := make([]string, 0, len(blocks))
+	for _, b := range blocks {
+		if b.Text == "" || (b.Type != "" && b.Type != "text") {
+			continue
+		}
+		parts = append(parts, b.Text)
+	}
+	return strings.Join(parts, "\n")
 }
 
 // extractPaths pulls path-like tokens from a single line.

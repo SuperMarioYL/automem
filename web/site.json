@@ -11,7 +11,7 @@
   "meta": {
     "visual_style": "neon-particle",
     "demo_source": "docs/demo-results.json",
-    "content_version": "0.6.0"
+    "content_version": "0.7.0"
   },
   "hero": {
     "headline": {
@@ -225,8 +225,13 @@
       }
     ]
   },
-  "content_version": "v0.6.0",
+  "content_version": "v0.7.0",
   "changelog": [
+    {
+      "version": "v0.7.0",
+      "zh": "capture 现在解析 Claude Code 的 JSONL 会话记录（transcript_path 指向的文件），不再把整份 JSON 当成一条用户消息；修正 examples/README.md 中过期的示例输出；版本一致性校验扩展到 web/site.json；修正 CHANGELOG 的链接引用。",
+      "en": "capture now parses Claude Code's JSONL transcript (the file at transcript_path) instead of collapsing the whole JSON into one user message; fixed stale output in examples/README.md; extended the version-lockstep guard to web/site.json; fixed the CHANGELOG link references."
+    },
     {
       "version": "v0.6.0",
       "zh": "新增 automem forget：按 ID 删除记忆（recall --print-ids 查看 ID）或 --all --yes 清空存储，删除走原子重写；修复 v0.5.0 版本号提交未合回 main 的问题；站点开始携带 content_version。",

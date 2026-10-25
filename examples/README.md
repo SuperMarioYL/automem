@@ -19,11 +19,13 @@ export AUTOMEM_DIR="$(mktemp -d)/.automem"
 ./automem stats
 ```
 
-Expected `recall` output:
+Expected `recall` output (role prefixes are stripped and the last user messages
+print newest-first, one per line):
 
 ```
-# memory 1/1  (score 1.000)
-User: refactor auth.py to use dataclasses ... keep the old constructor working
+# memory 1/1  (score 1.333)
+also make sure the old constructor keeps working for callers we don't own
+refactor auth.py to use dataclasses
 files: auth.py
 ```
 

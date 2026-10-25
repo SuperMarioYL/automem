@@ -75,6 +75,69 @@ func TestParseTranscriptRolelessIsOneUserMessage(t *testing.T) {
 	}
 }
 
+// TestParseTranscriptClaudeCodeJSONL guards the JSONL fix: the Claude Code Stop
+// hook hands capture the file at its transcript_path, which is JSONL (one JSON
+// object per turn) rather than "role: text". Before the fix no roleLine matched,
+// sawRole stayed false, and the roleless fallback collapsed the whole file into
+// one user message — so the stored summary was the raw JSON text truncated at
+// maxSummaryRunes instead of the human's messages.
+func TestParseTranscriptClaudeCodeJSONL(t *testing.T) {
+	raw := strings.Join([]string{
+		`{"type":"user","message":{"role":"user","content":"refactor auth.py to use dataclasses"},"cwd":"/proj/api","sessionId":"abc"}`,
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"/proj/api/src/auth.py"}}]},"cwd":"/proj/api"}`,
+		`{"type":"user","message":{"role":"user","content":[{"type":"text","text":"also make sure the old constructor keeps working for callers we don't own"}]},"cwd":"/proj/api"}`,
+	}, "\n")
+
+	tr, err := ParseTranscript(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("ParseTranscript: %v", err)
+	}
+
+	if len(tr.UserMessages) != 2 {
+		t.Fatalf("expected 2 user messages from JSONL transcript, got %d: %q", len(tr.UserMessages), tr.UserMessages)
+	}
+	if !strings.Contains(tr.UserMessages[0], "refactor auth.py to use dataclasses") {
+		t.Errorf("first user message wrong: %q", tr.UserMessages[0])
+	}
+	if !strings.Contains(tr.UserMessages[1], "old constructor keeps working") {
+		t.Errorf("second user message wrong: %q", tr.UserMessages[1])
+	}
+	if !containsAll(tr.Paths, "/proj/api/src/auth.py") {
+		t.Errorf("tool_use file_path not extracted: %v", tr.Paths)
+	}
+
+	// The whole point: the summary must be human text, not a JSON dump.
+	rec := Extract(tr, Options{Agent: "claude-code", Cwd: "/proj/api"})
+	if strings.Contains(rec.Summary, `{"type":`) || strings.Contains(rec.Summary, "sessionId") {
+		t.Errorf("summary carries the raw JSON blob instead of the messages:\n%s", rec.Summary)
+	}
+	if !strings.HasPrefix(rec.Summary, "also make sure the old constructor keeps working") {
+		t.Errorf("summary should lead with the newest user message, got:\n%s", rec.Summary)
+	}
+}
+
+// TestParseTranscriptClaudeCodeJSONLExcludesToolResult guards against turning
+// tool output into a "user message": Claude Code records tool results as
+// role=user entries whose content is a tool_result block, and that is not
+// something the human asked for.
+func TestParseTranscriptClaudeCodeJSONLExcludesToolResult(t *testing.T) {
+	raw := strings.Join([]string{
+		`{"type":"user","message":{"role":"user","content":"fix the parser"},"cwd":"/proj"}`,
+		`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok: 42 tests passed"}]},"cwd":"/proj"}`,
+	}, "\n")
+
+	tr, err := ParseTranscript(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("ParseTranscript: %v", err)
+	}
+	if len(tr.UserMessages) != 1 {
+		t.Fatalf("expected only the typed prompt as a user message, got %d: %q", len(tr.UserMessages), tr.UserMessages)
+	}
+	if strings.Contains(tr.UserMessages[0], "tests passed") {
+		t.Errorf("tool_result output leaked into UserMessages: %q", tr.UserMessages[0])
+	}
+}
+
 func TestExtractIsDeterministic(t *testing.T) {
 	tr := Transcript{
 		UserMessages: []string{"first", "second", "third"},

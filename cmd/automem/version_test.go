@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -11,17 +13,20 @@ import (
 )
 
 // TestVersionLockstep is the single-source-of-truth guard against version
-// drift: it asserts that the three in-repo version surfaces the v0.4.0 tag
-// shipped out of lockstep — the VERSION file, the `version` var this binary
-// reports via `automem --version` (overridable by goreleaser's
-// -X main.version ldflag, but the in-source default must track the release) —
-// and the head entry of CHANGELOG.md all read the same version.
+// drift: it asserts that the four in-repo version surfaces agree — the VERSION
+// file, the `version` var this binary reports via `automem --version`
+// (overridable by goreleaser's -X main.version ldflag, but the in-source
+// default must track the release), the head entry of CHANGELOG.md, and the two
+// version fields web/site.json carries (`meta.content_version` bare, and the
+// v-prefixed top-level `content_version` the site renders as its footer tag).
 //
-// automem is a Go CLI with no web/site.json (unlike a sibling project whose
-// site.json content_version is a fourth axis); the lockstep invariant here is
-// therefore VERSION == main.version == CHANGELOG head. The test locates the
-// repo-root files via runtime.Caller so it is independent of the test's
-// working directory (go test runs from the package dir).
+// web/site.json is a real fourth axis: v0.6.0 added the product site, so a
+// release that bumps VERSION + main.version + CHANGELOG but forgets site.json
+// would publish a site advertising a stale content_version with CI still green.
+// This test closes that gap.
+//
+// The test locates the repo-root files via runtime.Caller so it is independent
+// of the test's working directory (go test runs from the package dir).
 //
 // On the v0.4.0 tag this test FAILS: VERSION and main.version read 0.3.0
 // while the CHANGELOG head is 0.1.0 (the v0.2.0/v0.3.0/v0.4.0 releases were
@@ -40,6 +45,10 @@ func TestVersionLockstep(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read CHANGELOG head: %v", err)
 	}
+	siteMeta, siteTop, err := siteVersionSurfaces(filepath.Join(repoRoot, "web", "site.json"))
+	if err != nil {
+		t.Fatalf("read web/site.json: %v", err)
+	}
 
 	// version is the package var main.go bakes in (mirrored by goreleaser's
 	// -X main.version at release time). A `go build` from source reports it
@@ -53,6 +62,32 @@ func TestVersionLockstep(t *testing.T) {
 	if versionFile != changelogHead {
 		t.Errorf("version drift: VERSION file = %q but CHANGELOG head = %q", versionFile, changelogHead)
 	}
+	if siteMeta != versionFile {
+		t.Errorf("version drift: web/site.json meta.content_version = %q but VERSION file = %q (the published site advertises a stale version)", siteMeta, versionFile)
+	}
+	if siteTop != "v"+versionFile {
+		t.Errorf("version drift: web/site.json content_version = %q but VERSION file = %q (the site footer tag is stale)", siteTop, versionFile)
+	}
+}
+
+// siteVersionSurfaces returns the two version fields web/site.json carries:
+// meta.content_version (the bare "0.7.0" form) and the top-level
+// content_version (the v-prefixed footer tag).
+func siteVersionSurfaces(path string) (meta, top string, err error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", err
+	}
+	var site struct {
+		Meta struct {
+			ContentVersion string `json:"content_version"`
+		} `json:"meta"`
+		ContentVersion string `json:"content_version"`
+	}
+	if err := json.Unmarshal(data, &site); err != nil {
+		return "", "", fmt.Errorf("parse %s: %w", path, err)
+	}
+	return site.Meta.ContentVersion, site.ContentVersion, nil
 }
 
 // repoRootFromCaller resolves the repository root from this test file's
@@ -66,6 +101,52 @@ func repoRootFromCaller() (string, error) {
 	// cmd/automem/version_test.go -> repo root is three directories up:
 	// version_test.go -> cmd/automem -> cmd -> <repo root>.
 	return filepath.Dir(filepath.Dir(filepath.Dir(file))), nil
+}
+
+// TestChangelogLinkReferences guards the changelog's link hygiene: every
+// released `## [X.Y.Z]` heading needs a matching `[X.Y.Z]:` reference
+// definition, and the `[Unreleased]` reference must compare from the newest
+// released tag. v0.6.0 shipped with neither — the 0.6.0 heading rendered as
+// literal text on GitHub, and `[Unreleased]` still diffed from v0.5.0,
+// re-including the released commits.
+func TestChangelogLinkReferences(t *testing.T) {
+	repoRoot, err := repoRootFromCaller()
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	data, err := readFileTrimmed(filepath.Join(repoRoot, "CHANGELOG.md"))
+	if err != nil {
+		t.Fatalf("read CHANGELOG.md: %v", err)
+	}
+
+	refs := map[string]string{}
+	for _, m := range regexp.MustCompile(`(?m)^\[([^\]]+)\]:\s*(\S+)`).FindAllStringSubmatch(data, -1) {
+		refs[m[1]] = m[2]
+	}
+
+	var released []string
+	for _, m := range regexp.MustCompile(`(?m)^##\s*\[([^\]]+)\]`).FindAllStringSubmatch(data, -1) {
+		v := strings.TrimSpace(m[1])
+		if v == "Unreleased" {
+			continue
+		}
+		released = append(released, v)
+		if _, ok := refs[v]; !ok {
+			t.Errorf("CHANGELOG.md has a `## [%s]` heading but no `[%s]:` link reference", v, v)
+		}
+	}
+	if len(released) == 0 {
+		t.Fatal("CHANGELOG.md has no released `## [x.y.z]` heading")
+	}
+
+	unreleased, ok := refs["Unreleased"]
+	if !ok {
+		t.Fatal("CHANGELOG.md has no `[Unreleased]:` reference")
+	}
+	// released[0] is the newest entry — Keep a Changelog lists newest first.
+	if want := "compare/v" + released[0] + "...HEAD"; !strings.HasSuffix(unreleased, want) {
+		t.Errorf("CHANGELOG.md [Unreleased] must compare from the newest release: want suffix %q, got %q", want, unreleased)
+	}
 }
 
 // changelogHeadVersion parses a Keep a Changelog file and returns the version
