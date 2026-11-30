@@ -54,6 +54,16 @@
         "en": "install --dry-run shows hook or wrapper changes.",
         "zh": "install --dry-run 展示 hook 或包装器修改。"
       }
+    },
+    {
+      "title": {
+        "en": "Tolerant capture",
+        "zh": "容错的捕获"
+      },
+      "body": {
+        "en": "A blank session writes nothing, and BOM files, oversized tool output or a half-written line never lose a capture.",
+        "zh": "空白会话不写入记录；带 BOM 的文件、超长的工具输出或写了一半的行都不会让捕获失败。"
+      }
     }
   ],
   "demo": {
