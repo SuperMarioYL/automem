@@ -11,7 +11,7 @@
   "meta": {
     "visual_style": "neon-particle",
     "demo_source": "docs/demo-results.json",
-    "content_version": "0.7.0"
+    "content_version": "0.8.0"
   },
   "hero": {
     "headline": {
@@ -225,8 +225,13 @@
       }
     ]
   },
-  "content_version": "v0.7.0",
+  "content_version": "v0.8.0",
   "changelog": [
+    {
+      "version": "v0.8.0",
+      "zh": "capture 不再为空白会话写入空记忆；单行超长（>8 MiB）的会话记录不再让整次捕获失败，损坏的 JSONL 行不再把原始 JSON 拼进摘要；带 UTF-8 BOM 的记录不再丢掉第一条用户消息；句末带句号的文件路径不再丢失语言标签。",
+      "en": "capture no longer stores an empty memory for a blank session; one oversized (>8 MiB) transcript line no longer fails the whole capture, and a corrupt JSONL line no longer welds raw JSON into the summary; a transcript saved with a UTF-8 BOM no longer loses its first user message; a sentence-final file path no longer loses its language tag."
+    },
     {
       "version": "v0.7.0",
       "zh": "capture 现在解析 Claude Code 的 JSONL 会话记录（transcript_path 指向的文件），不再把整份 JSON 当成一条用户消息；修正 examples/README.md 中过期的示例输出；版本一致性校验扩展到 web/site.json；修正 CHANGELOG 的链接引用。",

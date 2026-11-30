@@ -20,6 +20,7 @@ package capture
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"path"
@@ -184,14 +185,13 @@ var pathLike = regexp.MustCompile(`(?:^|[\s"'` + "`" + `(])((?:~/|/)?(?:[\w.-]+/
 // treated as a single user message — so `echo "fix auth" | automem capture`
 // still produces a useful record.
 func ParseTranscript(r io.Reader) (Transcript, error) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-
 	var t Transcript
 	seenPath := map[string]struct{}{}
 	var curRole string
 	var curMsg strings.Builder
 	sawRole := false
+	sawJSONL := false
+	firstLine := true
 
 	flush := func() {
 		if curRole == "user" || curRole == "human" {
@@ -203,8 +203,15 @@ func ParseTranscript(r io.Reader) (Transcript, error) {
 		curMsg.Reset()
 	}
 
-	for sc.Scan() {
-		line := sc.Text()
+	err := forEachLine(r, func(line string) {
+		// A UTF-8 BOM is invisible but is not whitespace to roleLine nor '{'
+		// to the JSONL check, so a transcript written by a BOM-adding tool
+		// would lose its first line to the flush below (curRole is still "").
+		// Strip it from the first line only; a BOM anywhere else is data.
+		if firstLine {
+			line = strings.TrimPrefix(line, "\ufeff")
+			firstLine = false
+		}
 
 		// Collect paths from every line, regardless of role.
 		for _, p := range extractPaths(line) {
@@ -224,11 +231,19 @@ func ParseTranscript(r io.Reader) (Transcript, error) {
 		// shape the rest of this loop understands, so the summary carries the
 		// human's messages rather than a truncated JSON blob.
 		if e, ok := parseClaudeCodeEntry(line); ok {
-			sawRole = true
+			sawRole, sawJSONL = true, true
 			flush()
 			curRole = e.role()
 			curMsg.WriteString(e.text())
-			continue
+			return
+		}
+
+		// Inside a JSONL transcript, a line that starts like a JSON object but
+		// does not decode is a corrupt or partially written record. Appending it
+		// to the current turn would weld raw JSON onto the human's words — the
+		// very defect the JSONL branch above exists to prevent — so drop it.
+		if sawJSONL && looksLikeJSONObject(line) {
+			return
 		}
 
 		if m := roleLine.FindStringSubmatch(line); m != nil {
@@ -236,21 +251,22 @@ func ParseTranscript(r io.Reader) (Transcript, error) {
 			flush()
 			curRole = strings.ToLower(m[1])
 			curMsg.WriteString(m[2])
-			continue
+			return
 		}
 		// Continuation of the current turn.
 		if curMsg.Len() > 0 {
 			curMsg.WriteByte('\n')
 		}
 		curMsg.WriteString(line)
+	})
+	if err != nil {
+		return Transcript{}, fmt.Errorf("capture: read transcript: %w", err)
 	}
+
 	// Snapshot the final buffer before flush resets it — needed for the
 	// roleless fallback below.
 	trailing := curMsg.String()
 	flush()
-	if err := sc.Err(); err != nil {
-		return Transcript{}, fmt.Errorf("capture: read transcript: %w", err)
-	}
 
 	// No explicit roles at all → the whole thing is one user message.
 	if !sawRole && len(t.UserMessages) == 0 {
@@ -260,6 +276,30 @@ func ParseTranscript(r io.Reader) (Transcript, error) {
 	}
 
 	return t, nil
+}
+
+// forEachLine calls fn for every line of r, in order, with no per-line size
+// limit. bufio.Scanner is deliberately not used: it fails the whole read with
+// ErrTooLong once a single line exceeds its buffer (8 MiB), and a real Claude
+// Code transcript legitimately carries multi-megabyte tool_result lines — one of
+// them used to abort the capture and lose the session. Lines are handed over
+// without their trailing "\n" or a CRLF's "\r".
+func forEachLine(r io.Reader, fn func(string)) error {
+	br := bufio.NewReader(r)
+	for {
+		line, err := br.ReadString('\n')
+		if line != "" {
+			line = strings.TrimSuffix(line, "\n")
+			line = strings.TrimSuffix(line, "\r")
+			fn(line)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+	}
 }
 
 // claudeCodeEntry is the subset of one Claude Code transcript line that capture
@@ -297,18 +337,25 @@ func (e claudeCodeEntry) text() string { return contentText(e.Message.Content) }
 // `type` or `message.role`, so a plain-text transcript line (never JSON) and an
 // unrelated JSON object both fall through to the text parser.
 func parseClaudeCodeEntry(line string) (claudeCodeEntry, bool) {
-	s := strings.TrimSpace(line)
-	if len(s) == 0 || s[0] != '{' {
+	if !looksLikeJSONObject(line) {
 		return claudeCodeEntry{}, false
 	}
 	var e claudeCodeEntry
-	if err := json.Unmarshal([]byte(s), &e); err != nil {
+	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &e); err != nil {
 		return claudeCodeEntry{}, false
 	}
 	if e.Type == "" && e.Message.Role == "" {
 		return claudeCodeEntry{}, false
 	}
 	return e, true
+}
+
+// looksLikeJSONObject reports whether line is meant to be a JSON object — its
+// first non-space byte is '{'. It both gates the Claude Code entry decoder and
+// distinguishes a corrupt JSONL record from human prose.
+func looksLikeJSONObject(line string) bool {
+	s := strings.TrimSpace(line)
+	return len(s) > 0 && s[0] == '{'
 }
 
 // contentText returns the human-readable text of a Claude Code message
@@ -351,6 +398,11 @@ func extractPaths(line string) []string {
 	out := make([]string, 0, len(matches))
 	for _, m := range matches {
 		p := strings.Trim(m[1], `"'`+"`"+`(),`)
+		// pathLike's final [\w.-]+ run also swallows a sentence-ending period
+		// ("… in src/auth.py."), which used to be stored as a path with no
+		// extension — no language tag, plus a duplicate "files:" entry next to
+		// the correctly spelled path. No path segment ends in '.', so trim it.
+		p = strings.TrimRight(p, ".")
 		if p == "" {
 			continue
 		}

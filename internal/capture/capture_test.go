@@ -263,6 +263,126 @@ func TestExtractPathsAbsoluteAndHome(t *testing.T) {
 	}
 }
 
+// TestParseTranscriptOversizedLine guards the size-cap fix: ParseTranscript used
+// to read the transcript with a bufio.Scanner capped at 8 MiB per line, so one
+// long tool_result line failed the whole read ("bufio.Scanner: token too long")
+// and the session was never stored — including the perfectly readable human
+// turns on either side of it. Real Claude Code transcripts carry such lines.
+func TestParseTranscriptOversizedLine(t *testing.T) {
+	huge := strings.Repeat("X", 9*1024*1024) // 9 MiB, over the old 8 MiB cap
+	raw := strings.Join([]string{
+		`{"type":"user","message":{"role":"user","content":"refactor auth.py to use dataclasses"}}`,
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_result","tool_use_id":"t1","content":"` + huge + `"}]}}`,
+		`{"type":"user","message":{"role":"user","content":"also keep the old constructor working"}}`,
+	}, "\n")
+
+	tr, err := ParseTranscript(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("one oversized line must not fail the capture: %v", err)
+	}
+	if len(tr.UserMessages) != 2 {
+		t.Fatalf("expected both user turns around the oversized line, got %d: %q", len(tr.UserMessages), tr.UserMessages)
+	}
+	if !strings.Contains(tr.UserMessages[0], "refactor auth.py") || !strings.Contains(tr.UserMessages[1], "old constructor") {
+		t.Errorf("user messages lost around the oversized line: %q", tr.UserMessages)
+	}
+	// Tool output must never leak into the summary, even when it is huge.
+	if rec := Extract(tr, Options{}); strings.Contains(rec.Summary, "XXXX") {
+		t.Errorf("tool_result text leaked into the summary")
+	}
+}
+
+// TestParseTranscriptCorruptJSONLLineIsSkipped guards the corrupt-line fix: a
+// JSONL line that starts with '{' but does not decode (a partial write, a
+// session cut mid-record) fell through to the continuation branch and was
+// appended verbatim to the pending user turn, welding raw JSON onto the human's
+// words — the exact fidelity defect v0.7.0 fixed for well-formed entries.
+func TestParseTranscriptCorruptJSONLLineIsSkipped(t *testing.T) {
+	raw := strings.Join([]string{
+		`{"type":"user","message":{"role":"user","content":"fix auth.py"}}`,
+		`{"type":"user","message":{"role":"user","content":"now update the tests for the new constructor`, // truncated
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}`,
+	}, "\n")
+
+	tr, err := ParseTranscript(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("ParseTranscript: %v", err)
+	}
+	if len(tr.UserMessages) != 1 || tr.UserMessages[0] != "fix auth.py" {
+		t.Fatalf("corrupt JSONL line should be dropped, got %q", tr.UserMessages)
+	}
+	rec := Extract(tr, Options{})
+	if strings.Contains(rec.Summary, `{"type":`) || strings.Contains(rec.Summary, "new constructor") {
+		t.Errorf("corrupt JSONL line leaked into the summary:\n%s", rec.Summary)
+	}
+}
+
+// TestParseTranscriptStripsUTF8BOM guards the BOM fix: U+FEFF is neither
+// whitespace to roleLine nor '{' to the JSONL check, so a BOM-prefixed first
+// line matched neither and was discarded by the first flush — silently losing
+// the freshest user message the summary is built around.
+func TestParseTranscriptStripsUTF8BOM(t *testing.T) {
+	raw := "\ufeffuser: fix the auth bug in auth.py\nassistant: ok\n"
+
+	tr, err := ParseTranscript(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("ParseTranscript: %v", err)
+	}
+	if len(tr.UserMessages) != 1 || tr.UserMessages[0] != "fix the auth bug in auth.py" {
+		t.Fatalf("BOM-prefixed user line lost, got %q", tr.UserMessages)
+	}
+	rec := Extract(tr, Options{})
+	if !strings.HasPrefix(rec.Summary, "fix the auth bug in auth.py") {
+		t.Errorf("summary should lead with the BOM-prefixed user message, got:\n%s", rec.Summary)
+	}
+}
+
+// TestParseTranscriptStripsUTF8BOMJSONL is the same guard for the JSONL shape
+// Claude Code actually writes: with a BOM the first entry never decoded, so the
+// stored summary was empty (or missing its first turn).
+func TestParseTranscriptStripsUTF8BOMJSONL(t *testing.T) {
+	raw := "\ufeff" + strings.Join([]string{
+		`{"type":"user","message":{"role":"user","content":"refactor the payments module"}}`,
+		`{"type":"assistant","message":{"role":"assistant","content":"done"}}`,
+	}, "\n")
+
+	tr, err := ParseTranscript(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("ParseTranscript: %v", err)
+	}
+	if len(tr.UserMessages) != 1 || tr.UserMessages[0] != "refactor the payments module" {
+		t.Fatalf("BOM-prefixed JSONL first turn lost, got %q", tr.UserMessages)
+	}
+}
+
+// TestExtractPathsTrailingSentencePeriod guards the path-trim fix: pathLike's
+// [\w.-]+ run swallows a sentence-ending period, so "src/auth.py." was stored as
+// a path with no extension — losing the "python" language tag (recall's
+// path-weighted signal) and printing the path twice in the "files:" line.
+func TestExtractPathsTrailingSentencePeriod(t *testing.T) {
+	if got := extractPaths("fix the auth flow in src/auth.py."); !containsAll(got, "src/auth.py") || containsAny(got, "src/auth.py.") {
+		t.Fatalf("sentence-final path not trimmed: %v", got)
+	}
+
+	tr, err := ParseTranscript(strings.NewReader("user: open src/auth.py and fix src/auth.py.\n"))
+	if err != nil {
+		t.Fatalf("ParseTranscript: %v", err)
+	}
+	rec := Extract(tr, Options{})
+	lines := strings.Split(rec.Summary, "\n")
+	if files := lines[len(lines)-1]; files != "files: src/auth.py" {
+		t.Errorf("files line should name src/auth.py exactly once, got:\n%s", rec.Summary)
+	}
+	if !containsAll(rec.Tags, "python") {
+		t.Errorf("language tag lost for the trimmed path: %v", rec.Tags)
+	}
+	for _, tag := range rec.Tags {
+		if strings.HasSuffix(tag, ".") {
+			t.Errorf("tag %q kept the sentence period: %v", tag, rec.Tags)
+		}
+	}
+}
+
 // --- helpers ---
 
 func containsAll(haystack []string, wants ...string) bool {
@@ -285,4 +405,13 @@ func isSorted(s []string) bool {
 		}
 	}
 	return true
+}
+
+func containsAny(haystack []string, want string) bool {
+	for _, h := range haystack {
+		if h == want {
+			return true
+		}
+	}
+	return false
 }

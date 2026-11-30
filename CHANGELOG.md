@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-01
+
+### Fixed
+
+- **A blank session no longer becomes an empty memory** — `capture` appended
+  whatever the extractor returned, so an empty or whitespace-only transcript
+  (`printf '' | automem capture`, or a wired Stop hook firing on a session with
+  no human turns) wrote a record with `"summary":""` and no tags. That record can
+  never be recalled — it has no token to match — and it permanently inflated the
+  `automem stats` headline. `capture` now prints
+  `capture: nothing to remember (…)` and writes nothing; the exit status stays 0
+  because the same code runs inside the Claude Code Stop hook.
+- **One bad transcript line no longer loses or corrupts the capture** — the
+  transcript was read with a `bufio.Scanner` capped at 8 MiB per line, so a single
+  long `tool_result` line failed the whole read with
+  `bufio.Scanner: token too long` and the session was never stored; and a JSONL
+  line that started with `{` but did not decode (a partial write, a session cut
+  mid-record) was appended verbatim to the pending user turn, welding raw JSON
+  onto the human's words — the fidelity defect v0.7.0 fixed for well-formed
+  entries. The transcript is now read with a line reader that has no per-line
+  limit, and once a transcript is recognized as Claude Code JSONL an undecodable
+  JSON line is skipped instead of becoming prose.
+- **A transcript saved with a UTF-8 BOM no longer loses its first message** —
+  U+FEFF is neither whitespace to the role regex nor `{` to the JSONL check, so a
+  BOM-prefixed first line matched neither and was discarded by the first flush:
+  `user: fix the auth bug in auth.py` stored only `files: auth.py`, and a
+  BOM-prefixed JSONL transcript stored an empty summary. A leading BOM is now
+  stripped before the line is classified.
+- **A sentence-final file path keeps its extension** — `pathLike`'s `[\w.-]+` run
+  swallowed the period that ends the sentence, so `… in src/auth.py.` was stored
+  as `src/auth.py.`: no `python` language tag (recall's path-weighted signal), a
+  `files:` line naming a path that does not exist, and a duplicate entry beside
+  the correctly spelled path. Trailing periods are trimmed from the extracted
+  token.
+
 ## [0.7.0] - 2026-10-26
 
 ### Fixed
@@ -134,7 +169,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a vhs `demo.tape` rendering the install → two-sessions → `stats` flow, and a
   bilingual README (English primary, Simplified Chinese sibling).
 
-[Unreleased]: https://github.com/SuperMarioYL/automem/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/SuperMarioYL/automem/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/SuperMarioYL/automem/releases/tag/v0.8.0
 [0.7.0]: https://github.com/SuperMarioYL/automem/releases/tag/v0.7.0
 [0.6.0]: https://github.com/SuperMarioYL/automem/releases/tag/v0.6.0
 [0.5.0]: https://github.com/SuperMarioYL/automem/releases/tag/v0.5.0

@@ -243,6 +243,41 @@ func firstLine(s string) string {
 	return s
 }
 
+// TestCaptureEmptyTranscriptStoresNothing guards the empty-record fix: capture
+// used to append whatever Extract returned, so an empty (or whitespace-only)
+// transcript wrote a record with an empty summary and no tags at exit 0. Such a
+// record can never be recalled and only inflates `automem stats`; the Claude Code
+// Stop hook fires on sessions with nothing to remember too.
+func TestCaptureEmptyTranscriptStoresNothing(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("AUTOMEM_DIR", dir)
+
+	for _, stdin := range []string{"", "   \n\n  \n"} {
+		out := run(t, stdin, "capture")
+		if !strings.Contains(out, "nothing to remember") {
+			t.Errorf("empty capture should say nothing was stored, got %q", out)
+		}
+		if strings.Contains(out, "captured ") {
+			t.Errorf("empty capture must not report a stored record, got %q", out)
+		}
+	}
+
+	if data, err := os.ReadFile(filepath.Join(dir, "store.jsonl")); err == nil && len(bytes.TrimSpace(data)) > 0 {
+		t.Errorf("empty captures wrote store lines:\n%s", data)
+	}
+	if stats := run(t, "", "stats"); !strings.HasPrefix(stats, "0 stored, 0 injected") {
+		t.Errorf("stats should still show an empty store, got %q", firstLine(stats))
+	}
+
+	// A real transcript still stores exactly one record.
+	if out := run(t, "user: fix the auth bug in auth.go", "capture"); !strings.Contains(out, "captured ") {
+		t.Errorf("non-empty capture should still store a record, got %q", out)
+	}
+	if stats := run(t, "", "stats"); !strings.HasPrefix(stats, "1 stored, 0 injected") {
+		t.Errorf("stats after a real capture: %q", firstLine(stats))
+	}
+}
+
 // TestExamplesReadmeOutput pins the output documented in examples/README.md to
 // what capture + recall actually print for the shipped example transcript and
 // query. That block had drifted: it claimed `score 1.000` and a pre-v0.4.0

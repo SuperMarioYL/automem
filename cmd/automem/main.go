@@ -33,7 +33,7 @@ const paidTierHint = "requires automem cloud — see lei6393.com/automem"
 // version is the semantic version of the binary. It is overridden at release
 // time via -ldflags "-X main.version=<tag>"; the default mirrors the VERSION
 // file so a `go build` from source still reports something sensible.
-var version = "0.7.0"
+var version = "0.8.0"
 
 func main() {
 	if err := newRootCmd().Execute(); err != nil {
@@ -176,6 +176,16 @@ func newCaptureCmd() *cobra.Command {
 				Cwd:         cwd,
 				MaxUserMsgs: maxMsgs,
 			})
+
+			// An empty summary means the transcript produced no user messages, no
+			// paths and no diff stat. Such a record has nothing to match on, so it
+			// could never be recalled and would only inflate `automem stats`. Skip
+			// it, and stay exit-0: this runs inside the Claude Code Stop hook, which
+			// fires on sessions with nothing to remember too.
+			if rec.Summary == "" {
+				fmt.Fprintln(cmd.OutOrStdout(), "capture: nothing to remember (transcript had no user messages, paths, or diff stat); no record written")
+				return nil
+			}
 
 			st, err := openStore()
 			if err != nil {
